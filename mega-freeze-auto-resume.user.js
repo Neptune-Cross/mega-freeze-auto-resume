@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MEGA 下载冻结自动暂停恢复
 // @namespace    local.codex.mega
-// @version      0.1.0
-// @description  检测到 MEGA 下载任务状态为“冻结/Frozen”时，自动全部暂停，等待 5 秒后全部继续。
+// @version      0.2.0
+// @description  检测到 MEGA 下载冻结或 5 秒无进度时，自动全部暂停，等待 5 秒后全部继续。
 // @match        https://mega.nz/*
 // @match        https://*.mega.nz/*
 // @run-at       document-idle
@@ -14,6 +14,7 @@
 
     const CONFIG = {
         scanIntervalMs: 1200,
+        stallThresholdMs: 5000,
         resumeDelayMs: 5000,
         postCycleCooldownMs: 8000,
         debug: false
@@ -25,6 +26,10 @@
         lastCycleAt: 0,
         lastMessage: '',
         frozenCount: 0,
+        lastDownloadedBytes: null,
+        previousDownloadedBytes: null,
+        lastProgressAt: 0,
+        stalledCycles: 0,
         cycles: 0,
         errors: 0
     };
@@ -89,14 +94,127 @@
         return Array.from(roots).filter(Boolean);
     }
 
+    function getDownloadRows() {
+        return Array.from(document.querySelectorAll('.transfer-task-row.download'));
+    }
+
     function findFrozenDownloadRows() {
-        const rows = Array.from(document.querySelectorAll('.transfer-task-row.download'));
+        const rows = getDownloadRows();
 
         return rows.filter((row) => {
             const statusNode = row.querySelector('.transfer-task-status');
             const statusText = normalizeText(statusNode ? statusNode.textContent : row.textContent);
             return hasAnyText(statusText, STATUS_WORDS);
         });
+    }
+
+    function parseSizeToBytes(sizeText) {
+        const text = normalizeText(sizeText)
+            .replace(/\u00a0/g, ' ')
+            .replace(/,/g, '');
+        const match = text.match(/([\d.]+)\s*([kmgtp]?i?b|bytes?|字节)?/i);
+        if (!match) {
+            return null;
+        }
+
+        const value = Number.parseFloat(match[1]);
+        if (!Number.isFinite(value)) {
+            return null;
+        }
+
+        const unit = String(match[2] || 'B').toUpperCase();
+        const multipliers = {
+            B: 1,
+            BYTE: 1,
+            BYTES: 1,
+            '字节': 1,
+            KB: 1024,
+            KIB: 1024,
+            MB: 1024 ** 2,
+            MIB: 1024 ** 2,
+            GB: 1024 ** 3,
+            GIB: 1024 ** 3,
+            TB: 1024 ** 4,
+            TIB: 1024 ** 4,
+            PB: 1024 ** 5,
+            PIB: 1024 ** 5
+        };
+
+        return value * (multipliers[unit] || 1);
+    }
+
+    function getDownloadedBytes(row) {
+        const sizeNode = row.querySelector('.transfer-size');
+        if (!sizeNode) {
+            return null;
+        }
+
+        const downloadedText = normalizeText(sizeNode.textContent).split('/')[0];
+        return parseSizeToBytes(downloadedText);
+    }
+
+    function getProgressSnapshot() {
+        const rows = getDownloadRows();
+        const downloadedValues = rows
+            .map(getDownloadedBytes)
+            .filter((bytes) => typeof bytes === 'number' && Number.isFinite(bytes));
+
+        if (!rows.length || !downloadedValues.length) {
+            return {
+                rows,
+                downloadedBytes: null
+            };
+        }
+
+        return {
+            rows,
+            downloadedBytes: downloadedValues.reduce((sum, bytes) => sum + bytes, 0)
+        };
+    }
+
+    function getStallTrigger() {
+        const snapshot = getProgressSnapshot();
+        STATE.lastDownloadedBytes = snapshot.downloadedBytes;
+
+        if (!snapshot.rows.length || snapshot.downloadedBytes === null) {
+            STATE.lastProgressAt = Date.now();
+            return null;
+        }
+
+        const previousBytes = STATE.previousDownloadedBytes;
+        if (previousBytes === undefined || previousBytes === null) {
+            STATE.previousDownloadedBytes = snapshot.downloadedBytes;
+            STATE.lastProgressAt = Date.now();
+            return null;
+        }
+
+        if (snapshot.downloadedBytes > previousBytes) {
+            STATE.previousDownloadedBytes = snapshot.downloadedBytes;
+            STATE.lastProgressAt = Date.now();
+            return null;
+        }
+
+        if (snapshot.downloadedBytes < previousBytes) {
+            STATE.previousDownloadedBytes = snapshot.downloadedBytes;
+            STATE.lastProgressAt = Date.now();
+            return null;
+        }
+
+        const stalledMs = Date.now() - STATE.lastProgressAt;
+        if (stalledMs < CONFIG.stallThresholdMs) {
+            return null;
+        }
+
+        if (!findActionButton('pause')) {
+            return null;
+        }
+
+        return {
+            type: 'stall',
+            rows: snapshot.rows,
+            stalledMs,
+            downloadedBytes: snapshot.downloadedBytes
+        };
     }
 
     function getButtonsInTransferUi() {
@@ -199,7 +317,7 @@
         badge = document.createElement('button');
         badge.id = 'mega-freeze-auto-resume-badge';
         badge.type = 'button';
-        badge.title = '点击启用/暂停 MEGA 下载冻结自动恢复';
+        badge.title = '点击启用/暂停 MEGA 下载冻结和停滞自动恢复';
         badge.style.cssText = [
             'position:fixed',
             'right:16px',
@@ -220,7 +338,7 @@
 
         badge.addEventListener('click', () => {
             STATE.enabled = !STATE.enabled;
-            setStatus(STATE.enabled ? '已启用，等待冻结' : '已暂停监控');
+            setStatus(STATE.enabled ? '已启用，等待冻结或停滞' : '已暂停监控');
         });
 
         document.body.appendChild(badge);
@@ -230,17 +348,25 @@
     function setStatus(message) {
         STATE.lastMessage = message;
         const badge = ensureBadge();
-        badge.textContent = `MEGA 冻结监控：${message}`;
+        badge.textContent = `MEGA 下载监控：${message}`;
         log(message);
     }
 
-    async function runPauseResumeCycle(frozenRows) {
+    function describeTrigger(trigger) {
+        if (trigger.type === 'frozen') {
+            return `检测到 ${trigger.rows.length} 个冻结任务`;
+        }
+
+        return `已下载数据 ${Math.round(trigger.stalledMs / 1000)} 秒没有增长`;
+    }
+
+    async function runPauseResumeCycle(trigger) {
         STATE.cycleRunning = true;
         STATE.lastCycleAt = Date.now();
-        STATE.frozenCount = frozenRows.length;
+        STATE.frozenCount = trigger.type === 'frozen' ? trigger.rows.length : STATE.frozenCount;
 
         try {
-            setStatus(`检测到 ${frozenRows.length} 个冻结任务，准备全部暂停`);
+            setStatus(`${describeTrigger(trigger)}，准备全部暂停`);
 
             const pauseButton = await waitForActionButton('pause', 3000);
             const resumeButtonBeforePause = pauseButton ? null : await waitForActionButton('resume', 500);
@@ -265,7 +391,12 @@
 
             clickElement(resumeButton);
             STATE.cycles += 1;
+            if (trigger.type === 'stall') {
+                STATE.stalledCycles += 1;
+            }
             STATE.lastCycleAt = Date.now();
+            STATE.previousDownloadedBytes = null;
+            STATE.lastProgressAt = Date.now();
             setStatus(`已全部继续，本页已处理 ${STATE.cycles} 次`);
         }
         catch (error) {
@@ -285,11 +416,15 @@
         }
 
         const frozenRows = findFrozenDownloadRows();
+        const frozenTrigger = frozenRows.length ? { type: 'frozen', rows: frozenRows } : null;
+        const stallTrigger = frozenTrigger ? null : getStallTrigger();
+        const trigger = frozenTrigger || stallTrigger;
+
         STATE.frozenCount = frozenRows.length;
 
-        if (!frozenRows.length) {
-            if (!STATE.lastMessage || /^检测到|^已全部|^执行失败/.test(STATE.lastMessage)) {
-                setStatus('等待冻结');
+        if (!trigger) {
+            if (!STATE.lastMessage || /^检测到|^已下载|^已全部|^执行失败/.test(STATE.lastMessage)) {
+                setStatus('等待冻结或停滞');
             }
             return;
         }
@@ -299,7 +434,7 @@
         }
 
         log('触发原因:', reason);
-        runPauseResumeCycle(frozenRows);
+        runPauseResumeCycle(trigger);
     }
 
     let scheduledScan = 0;
@@ -321,7 +456,7 @@
             return;
         }
 
-        setStatus('等待冻结');
+        setStatus('等待冻结或停滞');
         window.setInterval(() => scan('interval'), CONFIG.scanIntervalMs);
 
         const observer = new MutationObserver(() => scheduleScan('mutation'));
@@ -343,7 +478,7 @@
             },
             resume: () => {
                 STATE.enabled = true;
-                setStatus('已启用，等待冻结');
+                setStatus('已启用，等待冻结或停滞');
                 scan('manual-resume');
             }
         };
