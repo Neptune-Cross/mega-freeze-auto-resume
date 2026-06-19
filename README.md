@@ -34,3 +34,7 @@ window.__megaFreezeAutoResume.state
 ```js
 window.__megaFreezeAutoResume.scan()
 ```
+
+## 友链
+
+- [linux.do](https://linux.do/)
