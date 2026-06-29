@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MEGA 下载冻结自动暂停恢复
 // @namespace    local.codex.mega
-// @version      0.2.0
-// @description  检测到 MEGA 下载冻结或 5 秒无进度时，自动全部暂停，等待 5 秒后全部继续。
+// @version      0.3.0
+// @description  检测到 MEGA 下载冻结或无进度时，自动全部暂停，等待后继续；恢复后先给停滞检测 10 秒宽限。
 // @match        https://mega.nz/*
 // @match        https://*.mega.nz/*
 // @run-at       document-idle
@@ -15,6 +15,7 @@
     const CONFIG = {
         scanIntervalMs: 1200,
         stallThresholdMs: 5000,
+        resumeStallGraceMs: 10000,
         resumeDelayMs: 5000,
         postCycleCooldownMs: 8000,
         debug: false
@@ -29,12 +30,17 @@
         lastDownloadedBytes: null,
         previousDownloadedBytes: null,
         lastProgressAt: 0,
+        stallGraceUntil: 0,
+        transferRunState: 'unknown',
+        pausedSince: 0,
         stalledCycles: 0,
         cycles: 0,
         errors: 0
     };
 
     const STATUS_WORDS = [/冻结/i, /\bfrozen\b/i];
+    const PAUSE_TEXT = [/全部暂停/i, /暂停全部/i, /\bpause all\b/i];
+    const RESUME_TEXT = [/全部继续/i, /继续全部/i, /全部恢复/i, /恢复全部/i, /\bresume all\b/i];
 
     function log(...args) {
         if (CONFIG.debug) {
@@ -172,12 +178,18 @@
         };
     }
 
-    function getStallTrigger() {
-        const snapshot = getProgressSnapshot();
+    function setProgressBaseline(snapshot) {
+        const currentBytes = snapshot ? snapshot.downloadedBytes : null;
+        STATE.previousDownloadedBytes = typeof currentBytes === 'number' ? currentBytes : null;
+        STATE.lastDownloadedBytes = STATE.previousDownloadedBytes;
+        STATE.lastProgressAt = Date.now();
+    }
+
+    function getStallTrigger(snapshot) {
         STATE.lastDownloadedBytes = snapshot.downloadedBytes;
 
         if (!snapshot.rows.length || snapshot.downloadedBytes === null) {
-            STATE.lastProgressAt = Date.now();
+            setProgressBaseline(snapshot);
             return null;
         }
 
@@ -201,6 +213,10 @@
         }
 
         const stalledMs = Date.now() - STATE.lastProgressAt;
+        if (Date.now() < STATE.stallGraceUntil) {
+            return null;
+        }
+
         if (stalledMs < CONFIG.stallThresholdMs) {
             return null;
         }
@@ -217,6 +233,24 @@
         };
     }
 
+    function getPausedTrigger(snapshot) {
+        if (STATE.transferRunState !== 'paused' || !STATE.stallGraceUntil) {
+            return null;
+        }
+
+        const now = Date.now();
+        if (now < STATE.stallGraceUntil) {
+            return null;
+        }
+
+        return {
+            type: 'paused',
+            rows: snapshot.rows,
+            stalledMs: now - (STATE.stallGraceUntil - CONFIG.resumeStallGraceMs),
+            downloadedBytes: snapshot.downloadedBytes
+        };
+    }
+
     function getButtonsInTransferUi() {
         const buttons = new Set();
 
@@ -227,45 +261,132 @@
         return Array.from(buttons);
     }
 
-    function findActionButton(kind) {
-        const pauseText = [/全部暂停/i, /暂停全部/i, /\bpause all\b/i];
-        const resumeText = [/全部继续/i, /继续全部/i, /全部恢复/i, /恢复全部/i, /\bresume all\b/i];
-
+    function getActionSelectors(kind) {
         const definitions = {
-            pause: {
-                selectors: [
-                    'button.transfer-state-btn.transfer-pause-icon',
-                    'button.transfer-pause-icon',
-                    'button[aria-label*="Pause" i]',
-                    'button[title*="Pause" i]'
-                ],
-                textPatterns: pauseText
-            },
-            resume: {
-                selectors: [
-                    'button.transfer-state-btn.transfer-resume-icon',
-                    'button.transfer-resume-icon',
-                    'button[aria-label*="Resume" i]',
-                    'button[title*="Resume" i]'
-                ],
-                textPatterns: resumeText
-            }
+            pause: [
+                'button.transfer-state-btn.transfer-pause-icon',
+                'button.transfer-pause-icon',
+                'button[aria-label*="Pause" i]',
+                'button[title*="Pause" i]'
+            ],
+            resume: [
+                'button.transfer-state-btn.transfer-resume-icon',
+                'button.transfer-resume-icon',
+                'button[aria-label*="Resume" i]',
+                'button[title*="Resume" i]'
+            ]
         };
 
-        const definition = definitions[kind];
+        return definitions[kind] || [];
+    }
+
+    function getActionTextPatterns(kind) {
+        return kind === 'resume' ? RESUME_TEXT : PAUSE_TEXT;
+    }
+
+    function isActionButtonElement(kind, element) {
+        if (!element) {
+            return false;
+        }
+
+        if (getActionSelectors(kind).some((selector) => element.matches(selector))) {
+            return true;
+        }
+
+        return hasAnyText(getElementSearchText(element), getActionTextPatterns(kind));
+    }
+
+    function findActionButton(kind) {
         const candidates = new Set();
 
-        definition.selectors.forEach((selector) => {
+        getActionSelectors(kind).forEach((selector) => {
             document.querySelectorAll(selector).forEach((element) => candidates.add(element));
         });
 
         getButtonsInTransferUi().forEach((button) => {
-            if (hasAnyText(getElementSearchText(button), definition.textPatterns)) {
+            if (isActionButtonElement(kind, button)) {
                 candidates.add(button);
             }
         });
 
         return Array.from(candidates).find(isUsableElement) || null;
+    }
+
+    function getTransferRunState() {
+        const pauseButton = findActionButton('pause');
+        const resumeButton = findActionButton('resume');
+
+        if (pauseButton && !resumeButton) {
+            return 'running';
+        }
+
+        if (resumeButton && !pauseButton) {
+            return 'paused';
+        }
+
+        if (pauseButton) {
+            return 'running';
+        }
+
+        if (resumeButton) {
+            return 'paused';
+        }
+
+        return 'unknown';
+    }
+
+    function startResumeStallGrace(reason, snapshot) {
+        STATE.stallGraceUntil = Date.now() + CONFIG.resumeStallGraceMs;
+        setProgressBaseline(snapshot);
+        log(reason);
+    }
+
+    function observeTransferRunState(snapshot) {
+        const currentState = getTransferRunState();
+        const previousState = STATE.transferRunState;
+
+        if (currentState === 'unknown') {
+            return currentState;
+        }
+
+        STATE.transferRunState = currentState;
+
+        if (currentState === 'paused' && previousState !== 'paused') {
+            STATE.pausedSince = Date.now();
+            if (getStallGraceRemainingMs() <= 0) {
+                STATE.stallGraceUntil = 0;
+            }
+        }
+
+        if (currentState === 'running') {
+            STATE.pausedSince = 0;
+        }
+
+        if (previousState === 'paused' && currentState === 'running') {
+            startResumeStallGrace('检测到从暂停状态恢复', snapshot);
+        }
+
+        return currentState;
+    }
+
+    function getStallGraceRemainingMs() {
+        return Math.max(0, STATE.stallGraceUntil - Date.now());
+    }
+
+    function handlePotentialManualResumeClick(event) {
+        const button = event.target && event.target.closest
+            ? event.target.closest('button, [role="button"]')
+            : null;
+
+        if (!button || !isActionButtonElement('resume', button)) {
+            return;
+        }
+
+        window.setTimeout(() => {
+            STATE.transferRunState = getTransferRunState();
+            startResumeStallGrace('检测到手动点击全部继续', getProgressSnapshot());
+            scheduleScan('manual-resume-click');
+        }, 300);
     }
 
     async function waitForActionButton(kind, timeoutMs) {
@@ -357,6 +478,10 @@
             return `检测到 ${trigger.rows.length} 个冻结任务`;
         }
 
+        if (trigger.type === 'paused') {
+            return `恢复后仍处于暂停状态`;
+        }
+
         return `已下载数据 ${Math.round(trigger.stalledMs / 1000)} 秒没有增长`;
     }
 
@@ -373,9 +498,11 @@
 
             if (pauseButton) {
                 clickElement(pauseButton);
+                STATE.transferRunState = 'paused';
                 setStatus(`已全部暂停，${CONFIG.resumeDelayMs / 1000} 秒后继续`);
             }
             else if (resumeButtonBeforePause) {
+                STATE.transferRunState = 'paused';
                 setStatus(`当前已是暂停状态，${CONFIG.resumeDelayMs / 1000} 秒后继续`);
             }
             else {
@@ -390,13 +517,13 @@
             }
 
             clickElement(resumeButton);
+            STATE.transferRunState = 'running';
             STATE.cycles += 1;
             if (trigger.type === 'stall') {
                 STATE.stalledCycles += 1;
             }
             STATE.lastCycleAt = Date.now();
-            STATE.previousDownloadedBytes = null;
-            STATE.lastProgressAt = Date.now();
+            startResumeStallGrace('脚本已执行全部继续', getProgressSnapshot());
             setStatus(`已全部继续，本页已处理 ${STATE.cycles} 次`);
         }
         catch (error) {
@@ -415,15 +542,25 @@
             return;
         }
 
+        const snapshot = getProgressSnapshot();
+        observeTransferRunState(snapshot);
+
         const frozenRows = findFrozenDownloadRows();
         const frozenTrigger = frozenRows.length ? { type: 'frozen', rows: frozenRows } : null;
-        const stallTrigger = frozenTrigger ? null : getStallTrigger();
-        const trigger = frozenTrigger || stallTrigger;
+        const pausedTrigger = frozenTrigger ? null : getPausedTrigger(snapshot);
+        const stallTrigger = frozenTrigger || pausedTrigger ? null : getStallTrigger(snapshot);
+        const trigger = frozenTrigger || pausedTrigger || stallTrigger;
 
         STATE.frozenCount = frozenRows.length;
 
         if (!trigger) {
-            if (!STATE.lastMessage || /^检测到|^已下载|^已全部|^执行失败/.test(STATE.lastMessage)) {
+            const graceRemainingMs = getStallGraceRemainingMs();
+            if (graceRemainingMs > 0 && STATE.transferRunState !== 'unknown') {
+                setStatus(`刚恢复，停滞检测 ${Math.ceil(graceRemainingMs / 1000)} 秒后恢复`);
+                return;
+            }
+
+            if (!STATE.lastMessage || /^检测到|^已下载|^已全部|^执行失败|^刚恢复/.test(STATE.lastMessage)) {
                 setStatus('等待冻结或停滞');
             }
             return;
@@ -458,6 +595,7 @@
 
         setStatus('等待冻结或停滞');
         window.setInterval(() => scan('interval'), CONFIG.scanIntervalMs);
+        document.addEventListener('click', handlePotentialManualResumeClick, true);
 
         const observer = new MutationObserver(() => scheduleScan('mutation'));
         observer.observe(document.documentElement, {
